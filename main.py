@@ -96,6 +96,18 @@ engine = create_engine(DATABASE_URL, pool_pre_ping=True)
 _MIGRACIONES = [
     "ALTER TABLE hato.animales ADD COLUMN IF NOT EXISTS foto_url2 text",
     "ALTER TABLE hato.animales ADD COLUMN IF NOT EXISTS fecha_nacimiento date",
+    # potreros (Fase 1): registro + a qué potrero pertenece cada animal
+    """CREATE TABLE IF NOT EXISTS hato.potreros (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        finca_id uuid NOT NULL REFERENCES hato.fincas(id) ON DELETE CASCADE,
+        nombre text NOT NULL,
+        area_ha numeric,
+        pasto text,
+        nota text,
+        creado_en timestamptz NOT NULL DEFAULT now()
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_potrero_finca ON hato.potreros(finca_id)",
+    "ALTER TABLE hato.animales ADD COLUMN IF NOT EXISTS potrero_id uuid REFERENCES hato.potreros(id) ON DELETE SET NULL",
     "ALTER TABLE hato.fincas ADD COLUMN IF NOT EXISTS caracterizacion text",
     "ALTER TABLE hato.fincas ADD COLUMN IF NOT EXISTS logo_url text",
     # suscripción
@@ -325,6 +337,16 @@ class AnimalIn(BaseModel):
     descripcion: Optional[str] = None
     peso_kg: Optional[float] = None
     fecha_nacimiento: Optional[date] = None
+    potrero_id: Optional[str] = None
+
+class PotreroIn(BaseModel):
+    nombre: str
+    area_ha: Optional[float] = None
+    pasto: Optional[str] = None
+    nota: Optional[str] = None
+
+class MoverIn(BaseModel):
+    potrero_id: Optional[str] = None
 
 class SalidaIn(BaseModel):
     motivo: str                              # venta | muerte | perdida | consumo | descarte | otra
@@ -645,10 +667,10 @@ def listar_animales(u=Depends(usuario_actual)):
 def crear_animal(a: AnimalIn, u=Depends(usuario_escritura)):
     with engine.begin() as con:
         aid = con.execute(text("""INSERT INTO hato.animales
-              (finca_id,arete,nombre,tipo,sexo,categoria,foto_url,foto_url2,descripcion,peso_kg,fecha_nacimiento)
-              VALUES(:f,:arete,:nombre,:tipo,:sexo,:cat,:foto,:foto2,:desc,:peso,:nac) RETURNING id"""),
+              (finca_id,arete,nombre,tipo,sexo,categoria,foto_url,foto_url2,descripcion,peso_kg,fecha_nacimiento,potrero_id)
+              VALUES(:f,:arete,:nombre,:tipo,:sexo,:cat,:foto,:foto2,:desc,:peso,:nac,:pot) RETURNING id"""),
               {"f": u["finca_id"], "arete": a.arete, "nombre": a.nombre, "tipo": a.tipo, "sexo": a.sexo,
-               "cat": a.categoria, "foto": a.foto_url, "foto2": a.foto_url2, "desc": a.descripcion, "peso": a.peso_kg, "nac": a.fecha_nacimiento}).scalar()
+               "cat": a.categoria, "foto": a.foto_url, "foto2": a.foto_url2, "desc": a.descripcion, "peso": a.peso_kg, "nac": a.fecha_nacimiento, "pot": a.potrero_id}).scalar()
     return {"id": str(aid)}
 
 @app.put("/animales/{animal_id}")
@@ -657,10 +679,10 @@ def editar_animal(animal_id: str, a: AnimalIn, u=Depends(usuario_actual)):
         _animal_de_finca(con, animal_id, u["finca_id"])
         con.execute(text("""UPDATE hato.animales SET
               arete=:arete,nombre=:nombre,tipo=:tipo,sexo=:sexo,categoria=:cat,
-              foto_url=:foto,foto_url2=:foto2,descripcion=:desc,peso_kg=COALESCE(:peso,peso_kg),fecha_nacimiento=:nac,actualizado_en=now()
+              foto_url=:foto,foto_url2=:foto2,descripcion=:desc,peso_kg=COALESCE(:peso,peso_kg),fecha_nacimiento=:nac,potrero_id=:pot,actualizado_en=now()
               WHERE id=:id AND finca_id=:f"""),
               {"id": animal_id, "f": u["finca_id"], "arete": a.arete, "nombre": a.nombre, "tipo": a.tipo,
-               "sexo": a.sexo, "cat": a.categoria, "foto": a.foto_url, "foto2": a.foto_url2, "desc": a.descripcion, "peso": a.peso_kg, "nac": a.fecha_nacimiento})
+               "sexo": a.sexo, "cat": a.categoria, "foto": a.foto_url, "foto2": a.foto_url2, "desc": a.descripcion, "peso": a.peso_kg, "nac": a.fecha_nacimiento, "pot": a.potrero_id})
     return {"ok": True}
 
 @app.delete("/animales/{animal_id}")
@@ -707,6 +729,49 @@ def listar_salidas(u=Depends(usuario_actual)):
     vendidos = [x for x in items if x["motivo_salida"] == "venta"]
     ingresos = sum(float(x["valor_venta"] or 0) for x in vendidos)
     return {"items": items, "total": len(items), "vendidos": len(vendidos), "ingresos": ingresos}
+
+# ---------------- potreros ----------------
+@app.get("/potreros")
+def listar_potreros(u=Depends(usuario_actual)):
+    with engine.begin() as con:
+        rows = con.execute(text("""SELECT p.*, (SELECT count(*) FROM hato.animales a WHERE a.potrero_id=p.id AND a.activo) AS animales
+              FROM hato.potreros p WHERE p.finca_id=:f ORDER BY p.nombre"""),
+              {"f": u["finca_id"]}).mappings().all()
+    return [dict(r) for r in rows]
+
+@app.post("/potreros")
+def crear_potrero(p: PotreroIn, u=Depends(usuario_escritura)):
+    with engine.begin() as con:
+        pid = con.execute(text("INSERT INTO hato.potreros(finca_id,nombre,area_ha,pasto,nota) VALUES(:f,:n,:a,:pa,:nt) RETURNING id"),
+              {"f": u["finca_id"], "n": p.nombre, "a": p.area_ha, "pa": p.pasto, "nt": p.nota}).scalar()
+    return {"id": str(pid)}
+
+@app.put("/potreros/{potrero_id}")
+def editar_potrero(potrero_id: str, p: PotreroIn, u=Depends(usuario_actual)):
+    with engine.begin() as con:
+        if not con.execute(text("SELECT id FROM hato.potreros WHERE id=:p AND finca_id=:f"), {"p": potrero_id, "f": u["finca_id"]}).first():
+            raise HTTPException(404, "Potrero no encontrado")
+        con.execute(text("UPDATE hato.potreros SET nombre=:n,area_ha=:a,pasto=:pa,nota=:nt WHERE id=:p"),
+              {"p": potrero_id, "n": p.nombre, "a": p.area_ha, "pa": p.pasto, "nt": p.nota})
+    return {"ok": True}
+
+@app.delete("/potreros/{potrero_id}")
+def borrar_potrero(potrero_id: str, u=Depends(usuario_actual)):
+    with engine.begin() as con:
+        if not con.execute(text("SELECT id FROM hato.potreros WHERE id=:p AND finca_id=:f"), {"p": potrero_id, "f": u["finca_id"]}).first():
+            raise HTTPException(404, "Potrero no encontrado")
+        con.execute(text("DELETE FROM hato.potreros WHERE id=:p"), {"p": potrero_id})   # animales.potrero_id -> NULL (FK)
+    return {"ok": True}
+
+@app.post("/animales/{animal_id}/mover")
+def mover_animal(animal_id: str, m: MoverIn, u=Depends(usuario_actual)):
+    with engine.begin() as con:
+        _animal_de_finca(con, animal_id, u["finca_id"])
+        if m.potrero_id and not con.execute(text("SELECT id FROM hato.potreros WHERE id=:p AND finca_id=:f"), {"p": m.potrero_id, "f": u["finca_id"]}).first():
+            raise HTTPException(404, "Potrero no encontrado")
+        con.execute(text("UPDATE hato.animales SET potrero_id=:p,actualizado_en=now() WHERE id=:a AND finca_id=:f"),
+              {"p": m.potrero_id, "a": animal_id, "f": u["finca_id"]})
+    return {"ok": True}
 
 # ---------------- pesajes / GDP ----------------
 @app.get("/animales/{animal_id}/pesajes")
