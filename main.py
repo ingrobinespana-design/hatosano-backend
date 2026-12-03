@@ -13,7 +13,7 @@ import secrets
 import urllib.request
 from email.message import EmailMessage
 from datetime import date, datetime, timedelta
-from typing import Optional
+from typing import Optional, List
 
 from fastapi import FastAPI, Depends, HTTPException, Header
 from fastapi.middleware.cors import CORSMiddleware
@@ -346,6 +346,10 @@ class PotreroIn(BaseModel):
     nota: Optional[str] = None
 
 class MoverIn(BaseModel):
+    potrero_id: Optional[str] = None
+
+class MoverLoteIn(BaseModel):
+    ids: List[str] = []
     potrero_id: Optional[str] = None
 
 class SalidaIn(BaseModel):
@@ -772,6 +776,20 @@ def mover_animal(animal_id: str, m: MoverIn, u=Depends(usuario_actual)):
         con.execute(text("UPDATE hato.animales SET potrero_id=:p,actualizado_en=now() WHERE id=:a AND finca_id=:f"),
               {"p": m.potrero_id, "a": animal_id, "f": u["finca_id"]})
     return {"ok": True}
+
+@app.post("/animales/mover-lote")
+def mover_lote(m: MoverLoteIn, u=Depends(usuario_actual)):
+    """Mueve varios animales (o todos) a un potrero de una sola vez. Solo toca animales activos de la finca."""
+    ids = [str(i) for i in (m.ids or []) if i][:5000]
+    if not ids:
+        raise HTTPException(400, "No elegiste animales")
+    with engine.begin() as con:
+        if m.potrero_id and not con.execute(text("SELECT id FROM hato.potreros WHERE id=:p AND finca_id=:f"), {"p": m.potrero_id, "f": u["finca_id"]}).first():
+            raise HTTPException(404, "Potrero no encontrado")
+        n = con.execute(text("""UPDATE hato.animales SET potrero_id=:p,actualizado_en=now()
+              WHERE finca_id=:f AND activo AND id::text = ANY(:ids)"""),
+              {"p": m.potrero_id, "f": u["finca_id"], "ids": ids}).rowcount
+    return {"ok": True, "movidos": n}
 
 # ---------------- pesajes / GDP ----------------
 @app.get("/animales/{animal_id}/pesajes")
