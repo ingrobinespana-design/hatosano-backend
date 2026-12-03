@@ -883,6 +883,30 @@ def crear_vacunacion(v: VacunacionIn, u=Depends(usuario_escritura)):
                "vac": v.vacunador, "firma": v.firma, "prox": v.proxima, "notas": v.notas, "cert": v.certificado_url}).scalar()
     return {"id": str(vid)}
 
+class VacCertIn(BaseModel):
+    certificado_url: Optional[str] = None   # nuevo certificado (Cloudinary); None = no cambia
+    quitar_cert: bool = False
+    lote: Optional[str] = None               # datos que trae el certificado del ICA
+    ciclo: Optional[str] = None
+    notas: Optional[str] = None
+
+@app.put("/vacunaciones/{vac_id}/certificado")
+def certificado_vacunacion(vac_id: str, d: VacCertIn, u=Depends(usuario_actual)):
+    """Adjunta/cambia/quita el certificado del ICA de una vacunación ya registrada
+    (el certificado suele llegar días después de vacunar) y completa lote/ciclo/notas."""
+    if d.certificado_url and not d.certificado_url.startswith("https://"):
+        raise HTTPException(400, "Enlace de certificado no válido")
+    with engine.begin() as con:
+        n = con.execute(text("""UPDATE hato.vacunaciones SET
+              certificado_url = CASE WHEN :quitar THEN NULL ELSE COALESCE(:cert, certificado_url) END,
+              lote=:lote, ciclo=:ciclo, notas=:notas
+              WHERE id=:id AND finca_id=:f"""),
+              {"quitar": d.quitar_cert, "cert": d.certificado_url, "lote": (d.lote or None), "ciclo": (d.ciclo or None),
+               "notas": (d.notas or None), "id": vac_id, "f": u["finca_id"]}).rowcount
+    if not n:
+        raise HTTPException(404, "Vacunación no encontrada")
+    return {"ok": True}
+
 @app.delete("/vacunaciones/{vac_id}")
 def borrar_vacunacion(vac_id: str, u=Depends(usuario_actual)):
     with engine.begin() as con:
