@@ -10,7 +10,10 @@ import ssl
 import json
 import smtplib
 import secrets
+import time
+import threading
 import urllib.request
+import urllib.parse
 from email.message import EmailMessage
 from datetime import date, datetime, timedelta
 from typing import Optional, List
@@ -77,6 +80,8 @@ def _ia_client():
         _ia_cliente = anthropic.Anthropic(api_key=ANTHROPIC_API_KEY)
     return _ia_cliente
 def _img_block(dataurl):
+    if isinstance(dataurl, str) and dataurl.startswith("https://"):   # fotos que ya están en Cloudinary
+        return {"type": "image", "source": {"type": "url", "url": dataurl}}
     try:
         head, b64 = dataurl.split(",", 1)
         mt = head.split(";")[0].split(":")[1] or "image/jpeg"
@@ -169,6 +174,78 @@ try:
             _con.execute(text(_sql))
 except Exception as _e:
     print("migracion:", _e)
+
+# ---------------- fotos livianas ----------------
+# Antes las fotos de los animales y las firmas se guardaban como dataURL (texto de ~80 KB) DENTRO de la BD,
+# y cada vez que se abría la app viajaban TODAS. Ahora se suben a Cloudinary y en la BD queda solo el enlace.
+CLOUDINARY_CLOUD = os.environ.get("CLOUDINARY_CLOUD", "dfrxbfsdy")
+CLOUDINARY_PRESET = os.environ.get("CLOUDINARY_PRESET", "tablon_putumayo")
+
+def _subir_cloudinary(dataurl: str):
+    """Sube una imagen en dataURL a Cloudinary (preset sin firma) y devuelve el enlace https, o None si falla."""
+    try:
+        cuerpo = urllib.parse.urlencode({"file": dataurl, "upload_preset": CLOUDINARY_PRESET}).encode()
+        req = urllib.request.Request(f"https://api.cloudinary.com/v1_1/{CLOUDINARY_CLOUD}/image/upload", data=cuerpo, method="POST")
+        with urllib.request.urlopen(req, timeout=40) as r:
+            j = json.loads(r.read().decode())
+        u = j.get("secure_url")
+        return u if u and u.startswith("https://") else None
+    except Exception as e:
+        print("cloudinary:", e)
+        return None
+
+def _a_enlace(valor):
+    """dataURL de imagen -> enlace de Cloudinary. Si la subida falla se deja como venía (no se pierde nada)."""
+    if valor and isinstance(valor, str) and valor.startswith("data:image"):
+        return _subir_cloudinary(valor) or valor
+    return valor
+
+_CAMPOS_FOTO = [("animales", "foto_url"), ("animales", "foto_url2"), ("vacunaciones", "firma")]
+
+def _migrar_fotos():
+    """Pasa a enlace las fotos/firmas viejas guardadas como dataURL. Antes de cambiar cada una guarda el
+    original en hato.fotos_respaldo (se puede revertir). Corre en segundo plano al arrancar; es idempotente."""
+    time.sleep(15)   # dejar que el servidor termine de arrancar
+    try:
+        with engine.begin() as con:
+            con.execute(text("""CREATE TABLE IF NOT EXISTS hato.fotos_respaldo (
+                id bigserial PRIMARY KEY, tabla text NOT NULL, fila uuid NOT NULL, campo text NOT NULL,
+                dato text NOT NULL, enlace text NOT NULL, creado_en timestamptz NOT NULL DEFAULT now())"""))
+        with engine.connect() as lk:
+            if not lk.execute(text("SELECT pg_try_advisory_lock(7310424)")).scalar():
+                return   # otro proceso ya lo está haciendo
+            try:
+                total = 0
+                for tabla, campo in _CAMPOS_FOTO:
+                    while total < 3000:
+                        with engine.begin() as con:
+                            filas = con.execute(text(f"SELECT id, {campo} AS v FROM hato.{tabla} WHERE {campo} LIKE 'data:image%' LIMIT 20")).mappings().all()
+                        if not filas:
+                            break
+                        avanzo = False
+                        for f in filas:
+                            url = _subir_cloudinary(f["v"])
+                            if not url:
+                                continue
+                            with engine.begin() as con:
+                                con.execute(text("INSERT INTO hato.fotos_respaldo(tabla,fila,campo,dato,enlace) VALUES(:t,:f,:c,:d,:u)"),
+                                            {"t": tabla, "f": f["id"], "c": campo, "d": f["v"], "u": url})
+                                con.execute(text(f"UPDATE hato.{tabla} SET {campo}=:u WHERE id=:f AND {campo}=:d"),
+                                            {"u": url, "f": f["id"], "d": f["v"]})
+                            total += 1
+                            avanzo = True
+                        if not avanzo:
+                            break   # Cloudinary no respondió: se reintenta en el próximo arranque
+                print("fotos pasadas a enlace:", total)
+            finally:
+                lk.execute(text("SELECT pg_advisory_unlock(7310424)"))
+    except Exception as e:
+        print("migrar fotos:", e)
+
+# El paso de las fotos VIEJAS a enlace cambia datos existentes de todas las fincas: solo corre si el dueño
+# lo autoriza poniendo MIGRAR_FOTOS=1 en las variables de entorno de Render (deja respaldo en hato.fotos_respaldo).
+if os.environ.get("MIGRAR_FOTOS") == "1":
+    threading.Thread(target=_migrar_fotos, daemon=True).start()
 
 pwd = CryptContext(schemes=["bcrypt"], deprecated="auto")
 security = HTTPBearer()   # el token se manda como  Authorization: Bearer <token>
@@ -674,7 +751,7 @@ def crear_animal(a: AnimalIn, u=Depends(usuario_escritura)):
               (finca_id,arete,nombre,tipo,sexo,categoria,foto_url,foto_url2,descripcion,peso_kg,fecha_nacimiento,potrero_id)
               VALUES(:f,:arete,:nombre,:tipo,:sexo,:cat,:foto,:foto2,:desc,:peso,:nac,:pot) RETURNING id"""),
               {"f": u["finca_id"], "arete": a.arete, "nombre": a.nombre, "tipo": a.tipo, "sexo": a.sexo,
-               "cat": a.categoria, "foto": a.foto_url, "foto2": a.foto_url2, "desc": a.descripcion, "peso": a.peso_kg, "nac": a.fecha_nacimiento, "pot": a.potrero_id}).scalar()
+               "cat": a.categoria, "foto": _a_enlace(a.foto_url), "foto2": _a_enlace(a.foto_url2), "desc": a.descripcion, "peso": a.peso_kg, "nac": a.fecha_nacimiento, "pot": a.potrero_id}).scalar()
     return {"id": str(aid)}
 
 @app.put("/animales/{animal_id}")
@@ -686,7 +763,7 @@ def editar_animal(animal_id: str, a: AnimalIn, u=Depends(usuario_actual)):
               foto_url=:foto,foto_url2=:foto2,descripcion=:desc,peso_kg=COALESCE(:peso,peso_kg),fecha_nacimiento=:nac,potrero_id=:pot,actualizado_en=now()
               WHERE id=:id AND finca_id=:f"""),
               {"id": animal_id, "f": u["finca_id"], "arete": a.arete, "nombre": a.nombre, "tipo": a.tipo,
-               "sexo": a.sexo, "cat": a.categoria, "foto": a.foto_url, "foto2": a.foto_url2, "desc": a.descripcion, "peso": a.peso_kg, "nac": a.fecha_nacimiento, "pot": a.potrero_id})
+               "sexo": a.sexo, "cat": a.categoria, "foto": _a_enlace(a.foto_url), "foto2": _a_enlace(a.foto_url2), "desc": a.descripcion, "peso": a.peso_kg, "nac": a.fecha_nacimiento, "pot": a.potrero_id})
     return {"ok": True}
 
 @app.delete("/animales/{animal_id}")
@@ -880,7 +957,7 @@ def crear_vacunacion(v: VacunacionIn, u=Depends(usuario_escritura)):
               {"f": u["finca_id"], "fe": v.fecha, "tipo": v.tipo, "lote": v.lote, "ciclo": v.ciclo,
                "todo": v.todo_hato, "num": v.num_animales,
                "aids": json.dumps(v.animal_ids) if v.animal_ids else None,
-               "vac": v.vacunador, "firma": v.firma, "prox": v.proxima, "notas": v.notas, "cert": v.certificado_url}).scalar()
+               "vac": v.vacunador, "firma": _a_enlace(v.firma), "prox": v.proxima, "notas": v.notas, "cert": v.certificado_url}).scalar()
     return {"id": str(vid)}
 
 class VacCertIn(BaseModel):
