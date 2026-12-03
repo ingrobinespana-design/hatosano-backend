@@ -95,6 +95,7 @@ engine = create_engine(DATABASE_URL, pool_pre_ping=True)
 # migraciones idempotentes (aditivas: no tocan datos existentes)
 _MIGRACIONES = [
     "ALTER TABLE hato.animales ADD COLUMN IF NOT EXISTS foto_url2 text",
+    "ALTER TABLE hato.animales ADD COLUMN IF NOT EXISTS fecha_nacimiento date",
     "ALTER TABLE hato.fincas ADD COLUMN IF NOT EXISTS caracterizacion text",
     "ALTER TABLE hato.fincas ADD COLUMN IF NOT EXISTS logo_url text",
     # suscripción
@@ -323,6 +324,7 @@ class AnimalIn(BaseModel):
     foto_url2: Optional[str] = None
     descripcion: Optional[str] = None
     peso_kg: Optional[float] = None
+    fecha_nacimiento: Optional[date] = None
 
 class SalidaIn(BaseModel):
     motivo: str                              # venta | muerte | perdida | consumo | descarte | otra
@@ -396,7 +398,7 @@ def publico_animal(animal_id: str):
     with engine.begin() as con:
         # Sin "AND activo": la hoja pública sigue viva aunque el animal ya haya salido del hato
         # (ej. vendido) — así el comprador conserva la trazabilidad por el link.
-        a = con.execute(text("SELECT id,finca_id,arete,nombre,tipo,sexo,categoria,foto_url,foto_url2,descripcion,peso_kg,motivo_salida,fecha_salida FROM hato.animales WHERE id=:a"),
+        a = con.execute(text("SELECT id,finca_id,arete,nombre,tipo,sexo,categoria,foto_url,foto_url2,descripcion,peso_kg,fecha_nacimiento,motivo_salida,fecha_salida FROM hato.animales WHERE id=:a"),
                         {"a": animal_id}).mappings().first()
         if not a:
             raise HTTPException(404, "Hoja de vida no encontrada")
@@ -643,10 +645,10 @@ def listar_animales(u=Depends(usuario_actual)):
 def crear_animal(a: AnimalIn, u=Depends(usuario_escritura)):
     with engine.begin() as con:
         aid = con.execute(text("""INSERT INTO hato.animales
-              (finca_id,arete,nombre,tipo,sexo,categoria,foto_url,foto_url2,descripcion,peso_kg)
-              VALUES(:f,:arete,:nombre,:tipo,:sexo,:cat,:foto,:foto2,:desc,:peso) RETURNING id"""),
+              (finca_id,arete,nombre,tipo,sexo,categoria,foto_url,foto_url2,descripcion,peso_kg,fecha_nacimiento)
+              VALUES(:f,:arete,:nombre,:tipo,:sexo,:cat,:foto,:foto2,:desc,:peso,:nac) RETURNING id"""),
               {"f": u["finca_id"], "arete": a.arete, "nombre": a.nombre, "tipo": a.tipo, "sexo": a.sexo,
-               "cat": a.categoria, "foto": a.foto_url, "foto2": a.foto_url2, "desc": a.descripcion, "peso": a.peso_kg}).scalar()
+               "cat": a.categoria, "foto": a.foto_url, "foto2": a.foto_url2, "desc": a.descripcion, "peso": a.peso_kg, "nac": a.fecha_nacimiento}).scalar()
     return {"id": str(aid)}
 
 @app.put("/animales/{animal_id}")
@@ -655,10 +657,10 @@ def editar_animal(animal_id: str, a: AnimalIn, u=Depends(usuario_actual)):
         _animal_de_finca(con, animal_id, u["finca_id"])
         con.execute(text("""UPDATE hato.animales SET
               arete=:arete,nombre=:nombre,tipo=:tipo,sexo=:sexo,categoria=:cat,
-              foto_url=:foto,foto_url2=:foto2,descripcion=:desc,peso_kg=COALESCE(:peso,peso_kg),actualizado_en=now()
+              foto_url=:foto,foto_url2=:foto2,descripcion=:desc,peso_kg=COALESCE(:peso,peso_kg),fecha_nacimiento=:nac,actualizado_en=now()
               WHERE id=:id AND finca_id=:f"""),
               {"id": animal_id, "f": u["finca_id"], "arete": a.arete, "nombre": a.nombre, "tipo": a.tipo,
-               "sexo": a.sexo, "cat": a.categoria, "foto": a.foto_url, "foto2": a.foto_url2, "desc": a.descripcion, "peso": a.peso_kg})
+               "sexo": a.sexo, "cat": a.categoria, "foto": a.foto_url, "foto2": a.foto_url2, "desc": a.descripcion, "peso": a.peso_kg, "nac": a.fecha_nacimiento})
     return {"ok": True}
 
 @app.delete("/animales/{animal_id}")
