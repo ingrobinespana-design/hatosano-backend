@@ -366,7 +366,9 @@ def salud():
 @app.get("/publico/animal/{animal_id}")
 def publico_animal(animal_id: str):
     with engine.begin() as con:
-        a = con.execute(text("SELECT id,finca_id,arete,nombre,tipo,sexo,categoria,foto_url,foto_url2,descripcion,peso_kg FROM hato.animales WHERE id=:a AND activo"),
+        # Sin "AND activo": la hoja pública sigue viva aunque el animal ya haya salido del hato
+        # (ej. vendido) — así el comprador conserva la trazabilidad por el link.
+        a = con.execute(text("SELECT id,finca_id,arete,nombre,tipo,sexo,categoria,foto_url,foto_url2,descripcion,peso_kg,motivo_salida,fecha_salida FROM hato.animales WHERE id=:a"),
                         {"a": animal_id}).mappings().first()
         if not a:
             raise HTTPException(404, "Hoja de vida no encontrada")
