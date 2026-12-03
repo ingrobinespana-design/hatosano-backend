@@ -120,6 +120,12 @@ _MIGRACIONES = [
     )""",
     "CREATE INDEX IF NOT EXISTS idx_vac_finca ON hato.vacunaciones(finca_id)",
     "ALTER TABLE hato.vacunaciones ADD COLUMN IF NOT EXISTS certificado_url text",
+    # salida del hato: por venta, muerte u otra causa (el animal sale del listado activo pero queda en el historial)
+    "ALTER TABLE hato.animales ADD COLUMN IF NOT EXISTS motivo_salida text",
+    "ALTER TABLE hato.animales ADD COLUMN IF NOT EXISTS fecha_salida date",
+    "ALTER TABLE hato.animales ADD COLUMN IF NOT EXISTS valor_venta numeric",
+    "ALTER TABLE hato.animales ADD COLUMN IF NOT EXISTS peso_salida numeric",
+    "ALTER TABLE hato.animales ADD COLUMN IF NOT EXISTS nota_salida text",
 ]
 try:
     with engine.begin() as _con:
@@ -294,6 +300,13 @@ class AnimalIn(BaseModel):
     foto_url2: Optional[str] = None
     descripcion: Optional[str] = None
     peso_kg: Optional[float] = None
+
+class SalidaIn(BaseModel):
+    motivo: str                              # venta | muerte | perdida | consumo | descarte | otra
+    fecha: date
+    valor_venta: Optional[float] = None      # solo cuando es venta
+    peso_salida: Optional[float] = None
+    nota: Optional[str] = None
 
 class PesajeIn(BaseModel):
     fecha: date
@@ -533,6 +546,43 @@ def baja_animal(animal_id: str, u=Depends(usuario_actual)):
         con.execute(text("UPDATE hato.animales SET activo=false,actualizado_en=now() WHERE id=:id"),
                     {"id": animal_id})
     return {"ok": True}
+
+@app.post("/animales/{animal_id}/salida")
+def salida_animal(animal_id: str, s: SalidaIn, u=Depends(usuario_actual)):
+    """Saca un animal del hato por venta/muerte/otra causa. Queda en el historial (/salidas), no se borra."""
+    with engine.begin() as con:
+        _animal_de_finca(con, animal_id, u["finca_id"])
+        con.execute(text("""UPDATE hato.animales SET activo=false,
+              motivo_salida=:m, fecha_salida=:fe, valor_venta=:val, peso_salida=:pe, nota_salida=:nt,
+              actualizado_en=now() WHERE id=:id AND finca_id=:f"""),
+              {"id": animal_id, "f": u["finca_id"], "m": s.motivo, "fe": s.fecha,
+               "val": s.valor_venta, "pe": s.peso_salida, "nt": s.nota})
+    return {"ok": True}
+
+@app.post("/animales/{animal_id}/reactivar")
+def reactivar_animal(animal_id: str, u=Depends(usuario_actual)):
+    """Devuelve al hato activo un animal que había salido (por si fue un error)."""
+    with engine.begin() as con:
+        _animal_de_finca(con, animal_id, u["finca_id"])
+        con.execute(text("""UPDATE hato.animales SET activo=true,
+              motivo_salida=NULL, fecha_salida=NULL, valor_venta=NULL, peso_salida=NULL, nota_salida=NULL,
+              actualizado_en=now() WHERE id=:id AND finca_id=:f"""),
+              {"id": animal_id, "f": u["finca_id"]})
+    return {"ok": True}
+
+@app.get("/salidas")
+def listar_salidas(u=Depends(usuario_actual)):
+    """Historial de animales que salieron del hato + totales (vendidos e ingresos)."""
+    with engine.begin() as con:
+        rows = con.execute(text("""SELECT id,arete,nombre,tipo,categoria,foto_url,
+              motivo_salida,fecha_salida,valor_venta,peso_salida,nota_salida
+              FROM hato.animales WHERE finca_id=:f AND NOT activo AND motivo_salida IS NOT NULL
+              ORDER BY fecha_salida DESC NULLS LAST, actualizado_en DESC"""),
+              {"f": u["finca_id"]}).mappings().all()
+    items = [dict(r) for r in rows]
+    vendidos = [x for x in items if x["motivo_salida"] == "venta"]
+    ingresos = sum(float(x["valor_venta"] or 0) for x in vendidos)
+    return {"items": items, "total": len(items), "vendidos": len(vendidos), "ingresos": ingresos}
 
 # ---------------- pesajes / GDP ----------------
 @app.get("/animales/{animal_id}/pesajes")
