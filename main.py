@@ -50,6 +50,18 @@ FROM_NOMBRE = os.environ.get("FROM_NOMBRE", "Hato Sano")
 RESEND_API_KEY = os.environ.get("RESEND_API_KEY", "")
 BREVO_API_KEY = os.environ.get("BREVO_API_KEY", "")   # API HTTP: Render BLOQUEA el SMTP saliente
 
+# ----- Notificaciones push (Web Push / VAPID) -----
+VAPID_PUBLIC = os.environ.get("VAPID_PUBLIC", "BAzELkSzFFoGUq53WFyseFLSMdvS_7PJXGrtv8hLWEQYlLnbnkaLL113xEWthgxNEaUqamd8yshkhDXRQ9GRdjE")
+VAPID_PRIVATE = os.environ.get("VAPID_PRIVATE", "")        # SECRETO: ponlo en Render. Sin esto no se ENVIAN pushes (suscribir sí).
+VAPID_SUBJECT = os.environ.get("VAPID_SUBJECT", "mailto:integrarservices@gmail.com")
+NOTIF_CRON_KEY = os.environ.get("NOTIF_CRON_KEY", "") or ADMIN_KEY   # para el disparador diario (/tareas/notificar)
+PUSH_CONFIGURADO = bool(VAPID_PUBLIC and VAPID_PRIVATE)
+try:
+    from pywebpush import webpush, WebPushException
+except Exception:
+    webpush = None
+    WebPushException = Exception
+
 # ----- IA (Claude API) — se activa poniendo ANTHROPIC_API_KEY en Render -----
 ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
 IA_MODELO_DESC = os.environ.get("IA_MODELO_DESC", "claude-haiku-4-5")      # descripciones (barato)
@@ -126,6 +138,17 @@ _MIGRACIONES = [
     "ALTER TABLE hato.animales ADD COLUMN IF NOT EXISTS valor_venta numeric",
     "ALTER TABLE hato.animales ADD COLUMN IF NOT EXISTS peso_salida numeric",
     "ALTER TABLE hato.animales ADD COLUMN IF NOT EXISTS nota_salida text",
+    # suscripciones de notificaciones push (Web Push), una por dispositivo
+    """CREATE TABLE IF NOT EXISTS hato.push_subs (
+        id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+        finca_id uuid NOT NULL REFERENCES hato.fincas(id) ON DELETE CASCADE,
+        usuario_id uuid,
+        endpoint text NOT NULL UNIQUE,
+        p256dh text NOT NULL,
+        auth text NOT NULL,
+        creado_en timestamptz NOT NULL DEFAULT now()
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_push_finca ON hato.push_subs(finca_id)",
 ]
 try:
     with engine.begin() as _con:
@@ -308,6 +331,11 @@ class SalidaIn(BaseModel):
     peso_salida: Optional[float] = None
     nota: Optional[str] = None
 
+class PushSubIn(BaseModel):
+    endpoint: str
+    p256dh: str
+    auth: str
+
 class PesajeIn(BaseModel):
     fecha: date
     peso_kg: float
@@ -381,6 +409,98 @@ def publico_animal(animal_id: str):
                           {"a": animal_id, "f": a["finca_id"]}).mappings().all()
     d = dict(a); d.pop("finca_id", None)
     return {"animal": d, "finca": fn, "finca_logo": finca_logo, "pesajes": [dict(x) for x in pes], "tratamientos": [dict(x) for x in trs]}
+
+# ---------------- notificaciones push (Web Push) ----------------
+def _pendientes_finca(con, finca_id):
+    """Avisos pendientes de una finca (hoy): lista de {titulo, cuerpo}, el más importante primero."""
+    avisos = []
+    hoy = date.today()
+    vac = con.execute(text("SELECT fecha, proxima FROM hato.vacunaciones WHERE finca_id=:f AND tipo='aftosa' ORDER BY fecha DESC LIMIT 1"),
+                      {"f": finca_id}).mappings().first()
+    if vac:
+        prox = vac["proxima"] or (vac["fecha"] + timedelta(days=180))
+        dias = (prox - hoy).days
+        if dias < 0:
+            avisos.append({"titulo": "💉 Aftosa VENCIDA (ICA)", "cuerpo": "Debía aplicarse el %s. Vacuna y regístrala cuanto antes." % prox.strftime("%d/%m/%Y")})
+        elif dias <= 15:
+            det = "Es hoy." if dias == 0 else ("Faltan %d días (el %s)." % (dias, prox.strftime("%d/%m/%Y")))
+            avisos.append({"titulo": "💉 Vacunación de aftosa (ICA)", "cuerpo": det + " Prepara el ciclo del ICA."})
+    nret = con.execute(text("SELECT count(*) FROM hato.tratamientos WHERE finca_id=:f AND apta_venta IS NOT NULL AND apta_venta > :h AND retiro_dias > 0"),
+                       {"f": finca_id, "h": hoy}).scalar()
+    if nret:
+        avisos.append({"titulo": "⛔ Animales en retiro", "cuerpo": "Tienes %d tratamiento(s) en periodo de retiro: no vender todavía." % nret})
+    return avisos
+
+def _enviar_push(sub, titulo, cuerpo, url=None):
+    if not (webpush and PUSH_CONFIGURADO):
+        return False
+    payload = json.dumps({"title": titulo, "body": cuerpo, "url": url or APP_URL})
+    try:
+        webpush(subscription_info={"endpoint": sub["endpoint"], "keys": {"p256dh": sub["p256dh"], "auth": sub["auth"]}},
+                data=payload, vapid_private_key=VAPID_PRIVATE, vapid_claims={"sub": VAPID_SUBJECT})
+        return True
+    except WebPushException as e:
+        code = getattr(getattr(e, "response", None), "status_code", None)
+        if code in (404, 410):
+            with engine.begin() as con:
+                con.execute(text("DELETE FROM hato.push_subs WHERE endpoint=:e"), {"e": sub["endpoint"]})
+        return False
+    except Exception:
+        return False
+
+@app.get("/push/config")
+def push_config():
+    return {"public_key": VAPID_PUBLIC, "habilitado": PUSH_CONFIGURADO}
+
+@app.post("/push/suscribir")
+def push_suscribir(s: PushSubIn, u=Depends(usuario_actual)):
+    with engine.begin() as con:
+        con.execute(text("""INSERT INTO hato.push_subs(finca_id,usuario_id,endpoint,p256dh,auth)
+              VALUES(:f,:u,:e,:p,:a)
+              ON CONFLICT (endpoint) DO UPDATE SET finca_id=:f,usuario_id=:u,p256dh=:p,auth=:a"""),
+              {"f": u["finca_id"], "u": u["usuario_id"], "e": s.endpoint, "p": s.p256dh, "a": s.auth})
+    return {"ok": True}
+
+@app.post("/push/baja")
+def push_baja(s: PushSubIn, u=Depends(usuario_actual)):
+    with engine.begin() as con:
+        con.execute(text("DELETE FROM hato.push_subs WHERE endpoint=:e AND finca_id=:f"),
+                    {"e": s.endpoint, "f": u["finca_id"]})
+    return {"ok": True}
+
+@app.post("/push/probar")
+def push_probar(u=Depends(usuario_actual)):
+    if not PUSH_CONFIGURADO:
+        raise HTTPException(503, "Push aún no configurado en el servidor (falta VAPID_PRIVATE en Render).")
+    with engine.begin() as con:
+        subs = con.execute(text("SELECT endpoint,p256dh,auth FROM hato.push_subs WHERE finca_id=:f"),
+                           {"f": u["finca_id"]}).mappings().all()
+    n = sum(1 for s in subs if _enviar_push(dict(s), "🔔 Hato Sano", "¡Listo! Las notificaciones de tu finca están activas.", APP_URL))
+    return {"ok": True, "enviadas": n, "dispositivos": len(subs)}
+
+@app.post("/tareas/notificar")
+def tareas_notificar(x_cron_key: str = Header(None)):
+    """Lo dispara un cron externo (1 vez al día). Revisa pendientes y envía push a cada finca suscrita."""
+    if not NOTIF_CRON_KEY or x_cron_key != NOTIF_CRON_KEY:
+        raise HTTPException(401, "No autorizado")
+    if not PUSH_CONFIGURADO:
+        raise HTTPException(503, "Falta VAPID_PRIVATE en Render.")
+    enviadas = 0; fincas = 0
+    with engine.begin() as con:
+        ids = [r[0] for r in con.execute(text("SELECT DISTINCT finca_id FROM hato.push_subs")).all()]
+    for fid in ids:
+        with engine.begin() as con:
+            avisos = _pendientes_finca(con, fid)
+            subs = con.execute(text("SELECT endpoint,p256dh,auth FROM hato.push_subs WHERE finca_id=:f"),
+                               {"f": fid}).mappings().all() if avisos else []
+        if not avisos:
+            continue
+        fincas += 1
+        a = avisos[0]
+        for s in subs:
+            if _enviar_push(dict(s), a["titulo"], a["cuerpo"], APP_URL):
+                enviadas += 1
+    return {"ok": True, "fincas_notificadas": fincas, "pushes_enviados": enviadas}
 
 # ---------------- finca (caracterización) ----------------
 @app.get("/finca")

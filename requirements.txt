@@ -6,3 +6,4 @@ passlib==1.7.4
 bcrypt==4.0.1
 PyJWT==2.9.0
 anthropic==0.69.0
+pywebpush==1.14.1
